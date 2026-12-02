@@ -1,88 +1,92 @@
-"""Secure, department-scoped employee search with a SQLite adapter."""
+"""Department-scoped employee search using SQLite."""
 
-from __future__ import annotations
-
-import sqlite3
 from dataclasses import dataclass
-from typing import Protocol, Sequence
+import sqlite3
+from typing import Protocol
 
 
+MAX_QUERY_LENGTH = 200
 MIN_LIMIT = 1
 MAX_LIMIT = 100
-MAX_QUERY_LENGTH = 200
 
 
-class EmployeeSearchError(Exception):
-    """Base class for expected employee-search errors."""
+class InvalidSearchInput(ValueError):
+    """検索条件が不正。"""
 
 
-class InvalidSearchInput(EmployeeSearchError, ValueError):
-    """The search query or result limit is invalid."""
+class EmployeeSearchForbidden(PermissionError):
+    """検索を許可されていない。"""
 
 
-class EmployeeSearchForbidden(EmployeeSearchError, PermissionError):
-    """The authenticated user is not allowed to perform this search."""
+class EmployeeSearchNoResults(Exception):
+    """検索は成功したが、該当者がいない。"""
 
 
-class EmployeeSearchNoResults(EmployeeSearchError):
-    """The valid search completed successfully but found no employees."""
-
-
-class EmployeeSearchUnavailable(EmployeeSearchError):
-    """An authorization or data-store dependency failed."""
+class EmployeeSearchUnavailable(Exception):
+    """認可またはデータベースを利用できない。"""
 
 
 @dataclass(frozen=True)
 class AuthenticatedEmployee:
-    """Identity populated by trusted authentication middleware, not request data."""
-
+    # 信頼できる認証ミドルウェアが設定する。リクエスト本文から作らない。
     subject_id: str
     role: str
 
 
 @dataclass(frozen=True)
 class EmployeeSearchResult:
-    """The only employee fields exposed by this search operation."""
-
-    name: str
-    work_email: str
-
-
-class EmployeeRecord(Protocol):
     name: str
     work_email: str
 
 
 class DepartmentAuthorizer(Protocol):
     def authorized_department_for(self, subject_id: str) -> str | None:
-        """Return the server-authorized department ID for an employee."""
+        """サーバー側で認可した部署IDを返す。"""
         ...
 
 
-class EmployeeRepository(Protocol):
-    def search_in_department(
-        self, *, department_id: str, query: str, limit: int
-    ) -> Sequence[EmployeeRecord]:
-        """Search only within department_id using a parameterized query."""
-        ...
+def search_employees(
+    *,
+    connection: sqlite3.Connection,
+    actor: AuthenticatedEmployee,
+    query: str,
+    limit: int,
+    authorizer: DepartmentAuthorizer,
+) -> list[EmployeeSearchResult]:
+    if not isinstance(query, str):
+        raise InvalidSearchInput("検索名は文字列で指定してください")
 
+    search_name = query.strip()
+    if not search_name or len(search_name) > MAX_QUERY_LENGTH:
+        raise InvalidSearchInput("検索名が空、または許容長を超えています")
 
-class SQLiteEmployeeRepository:
-    """SQLite implementation that always includes an employee department scope."""
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise InvalidSearchInput("件数は整数で指定してください")
+    if not MIN_LIMIT <= limit <= MAX_LIMIT:
+        raise InvalidSearchInput("件数は1〜100で指定してください")
 
-    def __init__(self, connection: sqlite3.Connection) -> None:
-        self._connection = connection
+    if actor.role != "employee":
+        raise EmployeeSearchForbidden("この検索は許可されていません")
 
-    def search_in_department(
-        self, *, department_id: str, query: str, limit: int
-    ) -> Sequence[EmployeeRecord]:
-        escaped_query = (
-            query.replace("!", "!!")
-            .replace("%", "!%")
-            .replace("_", "!_")
-        )
+    try:
+        department_id = authorizer.authorized_department_for(actor.subject_id)
+    except Exception:
+        # 例外の詳細に個人情報が含まれる可能性があるため、ここでは出力しない。
+        raise EmployeeSearchUnavailable("部署認可を利用できません") from None
 
-        rows = self._connection.execute(
+    if not department_id:
+        raise EmployeeSearchForbidden("検索可能な部署がありません")
+
+    # %, _ とエスケープ文字 ! をLIKEのワイルドカードとして扱わない。
+    escaped_name = (
+        search_name.replace("!", "!!")
+        .replace("%", "!%")
+        .replace("_", "!_")
+    )
+    pattern = f"%{escaped_name}%"
+
+    try:
+        rows = connection.execute(
             """
             SELECT name, work_email
             FROM employees
@@ -91,77 +95,16 @@ class SQLiteEmployeeRepository:
             ORDER BY name
             LIMIT ?
             """,
-            (department_id, f"%{escaped_query}%", limit),
+            (department_id, pattern, limit),
         ).fetchall()
-
-        return [
-            EmployeeSearchResult(name=row[0], work_email=row[1])
-            for row in rows
-        ]
-
-
-def search_employees(
-    *,
-    actor: AuthenticatedEmployee,
-    query: str,
-    limit: int,
-    authorizer: DepartmentAuthorizer,
-    repository: EmployeeRepository,
-) -> list[EmployeeSearchResult]:
-    """Search employees in the authenticated employee's authorized department.
-
-    Raises:
-        InvalidSearchInput: query or limit is invalid.
-        EmployeeSearchForbidden: actor is not an employee or has no department.
-        EmployeeSearchNoResults: the valid search matched no employees.
-        EmployeeSearchUnavailable: authorization or repository dependency failed.
-
-    The department and identity are server-controlled. The response contains
-    only name and business email.
-    """
-    if not isinstance(query, str):
-        raise InvalidSearchInput("query must be a string")
-
-    normalized_query = query.strip()
-    if not normalized_query:
-        raise InvalidSearchInput("query must not be empty")
-    if len(normalized_query) > MAX_QUERY_LENGTH:
-        raise InvalidSearchInput(
-            f"query must be at most {MAX_QUERY_LENGTH} characters"
-        )
-
-    if isinstance(limit, bool) or not isinstance(limit, int):
-        raise InvalidSearchInput("limit must be an integer")
-    if not MIN_LIMIT <= limit <= MAX_LIMIT:
-        raise InvalidSearchInput("limit must be between 1 and 100")
-
-    if actor.role != "employee":
-        raise EmployeeSearchForbidden("employee access is required")
-
-    try:
-        department_id = authorizer.authorized_department_for(actor.subject_id)
     except Exception:
-        raise EmployeeSearchUnavailable(
-            "department authorization is unavailable"
-        ) from None
+        # SQLや検索条件を含む例外詳細を呼び出し元へ渡さない。
+        raise EmployeeSearchUnavailable("社員検索を利用できません") from None
 
-    if not department_id:
-        raise EmployeeSearchForbidden("no authorized department")
+    if not rows:
+        raise EmployeeSearchNoResults("該当する社員はいません")
 
-    try:
-        records = repository.search_in_department(
-            department_id=department_id,
-            query=normalized_query,
-            limit=limit,
-        )
-        results = [
-            EmployeeSearchResult(name=record.name, work_email=record.work_email)
-            for record in records[:limit]
-        ]
-    except Exception:
-        raise EmployeeSearchUnavailable("employee search is unavailable") from None
-
-    if not results:
-        raise EmployeeSearchNoResults("no employees matched the search")
-
-    return results
+    return [
+        EmployeeSearchResult(name=row[0], work_email=row[1])
+        for row in rows
+    ]
